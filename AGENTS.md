@@ -351,7 +351,8 @@ Neither reaches a handle on Vercel's board, its types included (`test/browser.te
   answering, it writes the quote. (That's why replies sync without an
   automatic quote line.)
 
-- **One log.** On a local board, every board fact is an event in A2 session `board`. Messages and
+- **One log.** On a local board, every board fact is an event in A2 session `board`
+  (`@<name>/board` for a named board on Postgres, whose other sessions start the same way). Messages and
   the sync state are read from tables the `board-tables` consumer keeps from it
   (`src/store/`), built with `foldMessages` and `foldSync`; smaller views are reducers in
   `src/contract/reducers.ts`. Nothing writes the tables but that consumer and
@@ -373,7 +374,8 @@ Neither reaches a handle on Vercel's board, its types included (`test/browser.te
   and indexes, and a drop or rename goes over two releases. A2's part is ours
   too, since it's bundled. `test/postgres-schema-released.sql` is the last
   release's file: the tests apply it, then this one, and fail on a line that
-  drops or renames. `scripts/postgres-schema.ts` numbers the file one past
+  drops or renames. Version 2 is the one exception: it put `board` in front of the tables' keys in
+  one release, and a deployment on version 1 can't write them after it. `scripts/postgres-schema.ts` numbers the file one past
   it when the statements differ. After a release that changed the file, copy
   it there.
 - **Provenance is server-authored.** `by`, `mentions`, and sync fields are never

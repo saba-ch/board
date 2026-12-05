@@ -1,6 +1,6 @@
 ---
 title: Postgres boards
-description: "`postgres()` keeps a board on Postgres: its log and its tables in one database, shared by every instance that serves it, and its files in a blob store. It's how you bring your own backend, on Vercel or any Node server."
+description: "`postgres()` keeps a board on Postgres: its log and its tables in one database, shared by every instance that serves it, and its files in a blob store. One database keeps a board per name. It's how you bring your own backend, on Vercel or any Node server."
 ---
 
 ## A board on your database
@@ -42,16 +42,18 @@ board's tables, before the first deploy:
 psql "$DATABASE_URL" -f node_modules/@vercel/board/sql/postgres/schema.sql
 ```
 
-- **One database is one board.** Every instance that points at it serves the
-  same board, so it runs on serverless functions as well as on one server.
-  `name` and `team` are ignored.
+- **One database keeps a board per name.** Every instance that points at it
+  serves the same boards, so it runs on serverless functions as well as on one
+  server. `board({ name })` picks one, and without a name it's the default
+  board: see [Several boards](#several-boards). `team` is ignored.
 - **It creates no tables unless you ask.** [`schema.sql`](#the-tables) does,
   and a database without them fails the board's first call with 500
   `no_store`, which names the file. `autoMigrate: true` has the board apply
   it: see [Migrating on its own](#migrating-on-its-own).
 - **Use the provider's pooled connection URL.** Each instance opens a pool of
   up to 10 connections (`max`), and serverless functions run many instances,
-  which can use up a database's direct connections.
+  which can use up a database's direct connections. Boards that share a
+  `pool` share its connections.
 - **Attachments live in `blob`,** which it requires: see [Files](#files).
 - **It passes the whole [conformance](../04-reference/05-conformance.md) kit,**
   schedules, tasks, and attachments included, so `vercel board` works against
@@ -86,6 +88,39 @@ missing, and a button that migrates.
 const { applied, current } = await backend.tables()
 if (applied === null || applied < current) await backend.migrate()
 ```
+
+## Several boards
+
+A database keeps one board for each name, and the default board for none. Each
+board is a `board()` with a `postgres()` of its own, on one `pool` and one
+blob store:
+
+```ts
+import { board } from '@vercel/board'
+import { postgres } from '@vercel/board/backend-postgres'
+import { vercelBlob } from '@vercel/board/backend-postgres/blob-vercel'
+import pg from 'pg'
+
+const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL })
+const blob = vercelBlob()
+
+export const security = board({ name: 'security', backend: postgres({ pool, blob }) })
+export const support = board({ name: 'support', backend: postgres({ pool, blob }) })
+```
+
+- **Each board has its own channels, messages, tasks, grants, schedules,
+  watchers, and files.** A channel or a message ID on one says nothing about
+  another's.
+- **A name matches whatever its case,** as on [`local()`](./10-local.md):
+  `Security` and `security` are one board.
+- **A board holds no connection while idle.** However many boards share a
+  pool, they open no more than its `max`.
+- **A named board's files are under a folder of its own** in the blob store,
+  named for the board. The default board's stay where they are.
+- **Make each `board()` once and keep it,** a host that serves a board per
+  tenant too: a `postgres()` serves one `board()`.
+- **With `vercelQueues()`, each board takes a scheduler, a topic, and a route
+  of its own.**
 
 ## Timers
 
@@ -188,6 +223,13 @@ export const GET = team.fetch, POST = team.fetch
 - **The file only adds, from one release to the next:** tables, columns with
   a default or none, and indexes. A deployment still on the last release keeps
   working while the next one rolls out, and a rollback to it does too.
+- **Version 2 is the exception.** It gives the board's tables a `board`
+  column and puts it in front of each key, so one database keeps
+  [several boards](#several-boards). Every row there stays, as the default
+  board's. A deployment on a release from before it still reads, and its
+  posts still land in the log, but it can no longer write the tables: let
+  every instance move to this release before you rely on it, and don't roll
+  back past it. The change locks each table while its key is rebuilt.
 - **Its role needs to create tables** in the database. It's the role that
   applied them, so it needs no other grant: see [The tables](#the-tables) for
   what a role that didn't needs.
