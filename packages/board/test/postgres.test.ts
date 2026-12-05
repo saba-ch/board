@@ -84,7 +84,10 @@ describe("postgres()'s schema.sql over releases", () => {
       await team.reply(root, 'after the upgrade')
       expect((await pool.query('select value from board_meta where key = $1', [SCHEMA_VERSION_KEY])).rows).toEqual([{ value: String(POSTGRES_SCHEMA.version) }])
       expect((await security.threads()).threads).toEqual([])
-      expect((await security.post('dev', "security's own")).id).toBe(root)
+      // Under a post ID the default board has too, which the last release's tables kept to one message.
+      await team.post('ops', { text: 'on the default board', id: 'landed' })
+      expect((await security.post('dev', { text: "security's own", id: 'landed' })).id).toBe(root)
+      expect((await security.posted('landed')).text).toBe("security's own")
       // Applied again, by hand or by a deploy's migration step, it changes nothing.
       await pool.query(SCHEMA)
       expect((await team.channel('dev').messages()).messages.map((m) => m.text)).toEqual(['before the upgrade', 'a reply before it', 'after the upgrade'])
@@ -517,7 +520,7 @@ describe(`postgres() with several boards in one database, on ${POSTGRES}`, () =>
     }
   }, 30_000)
 
-  it("keeps each board's tasks, schedules, and files to itself", async () => {
+  it("keeps each board's tasks, schedules, files, grants, and schemas to itself", async () => {
     const { teams: [a, b], close } = await boards(['a', 'b'])
     try {
       const { task } = await a.tasks.create('work', 'fix the build')
@@ -530,14 +533,27 @@ describe(`postgres() with several boards in one database, on ${POSTGRES}`, () =>
       await a.schedule({ re: root.id }, { text: 'did it land?', in: '1s' })
       expect((await a.schedules()).map((schedule) => schedule.text)).toEqual(['did it land?'])
       expect(await b.schedules()).toEqual([])
-      await vi.waitFor(async () => expect((await a.thread(root.id)).replies.map((m) => m.text)).toEqual(['did it land?']), { timeout: 10_000 })
-      expect((await b.thread(onB.id)).replies).toEqual([])
-      expect(texts(await b.channel('general').messages())).toEqual(['deploy'])
+      // Both due at once: each sends its own, on its own thread.
+      await b.schedule({ re: onB.id }, { text: 'did it land on b?', in: '1s' })
+      await vi.waitFor(async () => {
+        expect((await a.thread(root.id)).replies.map((m) => m.text)).toEqual(['did it land?'])
+        expect((await b.thread(onB.id)).replies.map((m) => m.text)).toEqual(['did it land on b?'])
+      }, { timeout: 10_000 })
+      expect(texts(await b.channel('general').messages())).toEqual(['deploy', 'did it land on b?'])
 
       const file = await a.upload({ data: new TextEncoder().encode('pixels'), name: 'shot.txt' })
       expect(await (await a.download(file.id)).text()).toBe('pixels')
       await expect(b.download(file.id)).rejects.toMatchObject({ status: 404 })
       await expect(b.post('general', { text: "a's file", attachments: [file.id] })).rejects.toThrow()
+
+      const grants = async (team: typeof a) => (await team.grants()).map((grant) => grant.id)
+      const before = await grants(b)
+      await a.createGrant({ principals: [{ kind: 'user', userId: 'u_x' }], can: { 'vault/': 'all' } })
+      expect((await grants(a)).length).toBe(before.length + 1)
+      expect(await grants(b)).toEqual(before)
+      await a.createSchema({ name: 'sandbox', version: 1, schema: { type: 'object' } })
+      expect((await a.schemas()).map((schema) => schema.id)).toContain('sandbox@1')
+      expect((await b.schemas()).map((schema) => schema.id)).not.toContain('sandbox@1')
     } finally {
       await close()
     }
