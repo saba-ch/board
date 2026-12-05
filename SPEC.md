@@ -1801,7 +1801,8 @@ reads from Vercel's API, which answers the same views.
   `board_terms` (labels and the mentions in each message's text, as an index), the sync state's four maps
   (`board_sync_threads`, `board_external_threads`, `board_copies`,
   `board_external_messages`), and `board_positions` (the last log index
-  applied). Each event is one transaction that claims its index first, so a
+  applied). On Postgres each row carries its board, the name `board()` was
+  given, in front of its key, so one database keeps a board per name. Each event is one transaction that claims its index first, so a
   retried or superseded attempt changes nothing. A writer applies its own
   events itself when each is the very next one, and otherwise waits for the
   consumer.

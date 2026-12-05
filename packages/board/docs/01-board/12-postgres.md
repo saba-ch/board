@@ -241,8 +241,10 @@ in the database. `vercelBlob()` is a private
 [Vercel Blob](https://vercel.com/docs/vercel-blob) store (`npm i @vercel/blob`),
 and it signs uploads, so files go straight to it, up to 100 MB each. Connect a
 Blob store to the project: the SDK finds it through `BLOB_READ_WRITE_TOKEN`, or
-the project's OIDC token and `BLOB_STORE_ID`. `prefix` keeps one board's files
-under a path of their own in a shared store.
+the project's OIDC token and `BLOB_STORE_ID`. A board with a name already
+keeps its files under a folder of its own, so the boards of one database can
+share a store. `prefix` puts a path in front of everything this deployment
+stores, for a store other things use too.
 
 For development, pull a Blob store's token with `vercel env pull`. For tests,
 any object with `put` and `get` will do:
