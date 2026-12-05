@@ -1,4 +1,5 @@
 import { mkdtempSync, rmSync } from 'node:fs'
+import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
@@ -555,11 +556,21 @@ async function postgresTables(): Promise<MessageTables> {
   return { ...store.tables, close: async () => (await store.close(), await pool.end()) }
 }
 
+/** A board's tables on a database where another board, with the same message IDs, has a history of its own. */
+async function postgresTablesBeside(): Promise<MessageTables> {
+  const pool = await freshPoolWithTables()
+  const other = postgresStore(pool, 'other')
+  for (const event of history(99, 150)) await other.tables.apply(event)
+  const store = postgresStore(pool, 'team')
+  return { ...store.tables, close: async () => (await store.close(), await other.close(), await pool.end()) }
+}
+
 /** The tables as a board keeps them: SQLite in a file, `memory()`, or Postgres. */
 const BACKENDS: { name: string; open: () => Promise<MessageTables>; enabled: boolean }[] = [
   { name: 'SQLite, in a file', open: async () => tablesOf(sqlite({ path: join(dir, `${++opened}.db`) })), enabled: true },
   { name: 'memory()', open: async () => tablesOf(memory()), enabled: true },
   { name: POSTGRES, open: postgresTables, enabled: true },
+  { name: `${POSTGRES}, beside another board's`, open: postgresTablesBeside, enabled: true },
 ]
 
 afterAll(() => rmSync(dir, { recursive: true, force: true }))
@@ -594,7 +605,47 @@ describe("a message's version", () => {
   })
 })
 
+/** SQLite's tables as they were before each row named its board, the ones whose keys changed. */
+const BEFORE_BOARDS = [
+  `create table board_messages (id integer primary key, event_id text not null unique, channel text not null, re integer, by_actor text not null,
+  by_principal text not null, by_profile text, from_key text, no_sync integer not null, text_lower text not null, deleted integer not null,
+  created_at integer not null, replies integer not null default 0, at integer, data text not null)`,
+  'create table board_versions (log_index integer primary key, message_id integer not null, data text not null)',
+  'create table board_terms (message_id integer not null, term text not null, value text not null, primary key (message_id, term, value))',
+  'create table board_sync_threads (thread text primary key, data text not null)',
+  'create table board_external_threads (external text primary key, thread text not null)',
+  'create table board_copies (message_id integer not null, target text not null, data text not null, primary key (message_id, target))',
+  'create table board_external_messages (key text primary key, message_id integer not null)',
+]
+
 describe('the SQL tables', () => {
+  it('open a SQLite file from before each row named its board, keep what it has, and go on from there', async () => {
+    const path = join(dir, 'before-boards.db')
+    const events = history(11, 240)
+    const before = sqlite({ path })
+    for (const event of events.slice(0, 160)) await before.tables.apply(event)
+    await before.close()
+    // Each table made again as it was, with the rows it had.
+    const raw = new DatabaseSync(path)
+    for (const create of BEFORE_BOARDS) {
+      const table = /create table (\w+)/.exec(create)![1]!
+      raw.exec(`alter table ${table} rename to moved`)
+      raw.exec(create)
+      const columns = raw.prepare('select name from pragma_table_info(?)').all(table).map((column) => column.name).join(', ')
+      raw.exec(`insert into ${table} (${columns}) select ${columns} from moved`)
+      raw.exec('drop table moved')
+    }
+    raw.close()
+
+    const tables = tablesOf(sqlite({ path }))
+    for (const event of events.slice(160)) await tables.apply(event)
+    const { messages, sync } = fold(events)
+    for (const message of Object.values(messages.byId)) expect(await tables.message(message.id)).toEqual(message)
+    for (const [thread, synced] of Object.entries(sync.threads)) expect(await tables.syncOf(thread)).toEqual(synced)
+    expect((await tables.threads({}, { limit: 500 })).threads).toEqual(expectedThreads(messages, () => true, { limit: 500 }))
+    await tables.close()
+  })
+
   it('index the mentions in a message text on a board written when they were the actor IDs a write resolved', async () => {
     const by = AUTHORS[0]
     const path = join(dir, 'mentions-before-text.db')

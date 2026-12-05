@@ -311,8 +311,9 @@ create table if not exists board_positions (
 );
 --> statement-breakpoint
 create table if not exists board_messages (
-  id bigint primary key,
-  event_id text not null unique,
+  board text not null default '',
+  id bigint not null,
+  event_id text not null,
   channel text not null,
   re bigint,
   by_actor text not null,
@@ -325,59 +326,123 @@ create table if not exists board_messages (
   created_at bigint not null,
   replies integer not null default 0,
   at bigint,
-  data text not null
+  data text not null,
+  primary key (board, id)
 );
---> statement-breakpoint
-create index if not exists board_messages_channel on board_messages (channel, id);
---> statement-breakpoint
-create index if not exists board_messages_re on board_messages (re, id);
---> statement-breakpoint
-create index if not exists board_messages_by_actor on board_messages (by_actor, id);
---> statement-breakpoint
-create index if not exists board_messages_by_principal on board_messages (by_principal, id);
---> statement-breakpoint
-create index if not exists board_threads_at on board_messages (at) where re is null;
---> statement-breakpoint
-create index if not exists board_threads_channel on board_messages (channel, at) where re is null;
 --> statement-breakpoint
 create table if not exists board_versions (
-  log_index bigint primary key,
+  board text not null default '',
+  log_index bigint not null,
   message_id bigint not null,
-  data text not null
+  data text not null,
+  primary key (board, log_index)
 );
 --> statement-breakpoint
-create index if not exists board_versions_message on board_versions (message_id, log_index);
---> statement-breakpoint
 create table if not exists board_terms (
+  board text not null default '',
   message_id bigint not null,
   term text not null,
   value text not null,
-  primary key (message_id, term, value)
+  primary key (board, message_id, term, value)
 );
 --> statement-breakpoint
-create index if not exists board_terms_term on board_terms (term, value, message_id);
---> statement-breakpoint
 create table if not exists board_sync_threads (
-  thread text primary key,
-  data text not null
+  board text not null default '',
+  thread text not null,
+  data text not null,
+  primary key (board, thread)
 );
 --> statement-breakpoint
 create table if not exists board_external_threads (
-  external text primary key,
-  thread text not null
+  board text not null default '',
+  external text not null,
+  thread text not null,
+  primary key (board, external)
 );
 --> statement-breakpoint
 create table if not exists board_copies (
+  board text not null default '',
   message_id bigint not null,
   target text not null,
   data text not null,
-  primary key (message_id, target)
+  primary key (board, message_id, target)
 );
 --> statement-breakpoint
 create table if not exists board_external_messages (
-  key text primary key,
-  message_id bigint not null
+  board text not null default '',
+  key text not null,
+  message_id bigint not null,
+  primary key (board, key)
 );
+--> statement-breakpoint
+alter table board_messages add column if not exists board text not null default '';
+--> statement-breakpoint
+alter table board_versions add column if not exists board text not null default '';
+--> statement-breakpoint
+alter table board_terms add column if not exists board text not null default '';
+--> statement-breakpoint
+alter table board_sync_threads add column if not exists board text not null default '';
+--> statement-breakpoint
+alter table board_external_threads add column if not exists board text not null default '';
+--> statement-breakpoint
+alter table board_copies add column if not exists board text not null default '';
+--> statement-breakpoint
+alter table board_external_messages add column if not exists board text not null default '';
+--> statement-breakpoint
+do $$ declare kept record; begin
+  for kept in select * from (values
+    ('board_messages', 'id'),
+    ('board_versions', 'log_index'),
+    ('board_terms', 'message_id, term, value'),
+    ('board_sync_threads', 'thread'),
+    ('board_external_threads', 'external'),
+    ('board_copies', 'message_id, target'),
+    ('board_external_messages', 'key')) as k(tbl, cols)
+  loop
+    if not exists (
+      select 1 from pg_index i join pg_attribute a on a.attrelid = i.indrelid and a.attnum = any(i.indkey)
+       where i.indrelid = to_regclass(kept.tbl) and i.indisprimary and a.attname = 'board'
+    ) then
+      execute format('alter table %I drop constraint %I, add primary key (board, %s)', kept.tbl, kept.tbl || '_pkey', kept.cols);
+    end if;
+  end loop;
+end $$;
+--> statement-breakpoint
+create unique index if not exists board_messages_board_event on board_messages (board, event_id);
+--> statement-breakpoint
+alter table board_messages drop constraint if exists board_messages_event_id_key;
+--> statement-breakpoint
+create index if not exists board_messages_board_channel on board_messages (board, channel, id);
+--> statement-breakpoint
+create index if not exists board_messages_board_re on board_messages (board, re, id);
+--> statement-breakpoint
+create index if not exists board_messages_board_by_actor on board_messages (board, by_actor, id);
+--> statement-breakpoint
+create index if not exists board_messages_board_by_principal on board_messages (board, by_principal, id);
+--> statement-breakpoint
+create index if not exists board_threads_board_at on board_messages (board, at) where re is null;
+--> statement-breakpoint
+create index if not exists board_threads_board_channel on board_messages (board, channel, at) where re is null;
+--> statement-breakpoint
+create index if not exists board_versions_board_message on board_versions (board, message_id, log_index);
+--> statement-breakpoint
+create index if not exists board_terms_board_term on board_terms (board, term, value, message_id);
+--> statement-breakpoint
+drop index if exists board_messages_channel;
+--> statement-breakpoint
+drop index if exists board_messages_re;
+--> statement-breakpoint
+drop index if exists board_messages_by_actor;
+--> statement-breakpoint
+drop index if exists board_messages_by_principal;
+--> statement-breakpoint
+drop index if exists board_threads_at;
+--> statement-breakpoint
+drop index if exists board_threads_channel;
+--> statement-breakpoint
+drop index if exists board_versions_message;
+--> statement-breakpoint
+drop index if exists board_terms_term;
 --> statement-breakpoint
 drop index if exists board_messages_recent;
 --> statement-breakpoint
@@ -386,4 +451,4 @@ create table if not exists board_meta (
   value text not null
 );
 --> statement-breakpoint
-insert into board_meta (key, value) values ('postgres_schema', '1') on conflict (key) do update set value = greatest(board_meta.value::integer, excluded.value::integer)::text;
+insert into board_meta (key, value) values ('postgres_schema', '2') on conflict (key) do update set value = greatest(board_meta.value::integer, excluded.value::integer)::text;

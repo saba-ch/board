@@ -28,6 +28,20 @@ export type Db = {
 /** The projection's name in `board_positions`, and the A2 consumer that runs it. */
 export const TABLES_CONSUMER = 'board-tables'
 
+/**
+ * The tables that keep boards' rows, each with the columns that key a row within its board: a
+ * database keeps several boards, and `board` says whose each row is, `''` for the default board's.
+ */
+export const BOARD_KEYS = {
+  board_messages: 'id',
+  board_versions: 'log_index',
+  board_terms: 'message_id, term, value',
+  board_sync_threads: 'thread',
+  board_external_threads: 'external',
+  board_copies: 'message_id, target',
+  board_external_messages: 'key',
+}
+
 /** The tables, as statements for one dialect. */
 export function ddl(dialect: Dialect): string[] {
   const big = dialect === 'postgres' ? 'bigint' : 'integer'
@@ -38,8 +52,9 @@ export function ddl(dialect: Dialect): string[] {
   log_index ${big} not null
 )`,
     `create table if not exists board_messages (
-  id ${big} primary key,
-  event_id text not null unique,
+  board text not null default '',
+  id ${big} not null,
+  event_id text not null,
   channel text not null,
   re ${big},
   by_actor text not null,
@@ -52,40 +67,72 @@ export function ddl(dialect: Dialect): string[] {
   created_at ${big} not null,
   replies integer not null default 0,
   at ${big},
-  data text not null
+  data text not null,
+  primary key (board, id)
 )`,
-    'create index if not exists board_messages_channel on board_messages (channel, id)',
-    'create index if not exists board_messages_re on board_messages (re, id)',
-    'create index if not exists board_messages_by_actor on board_messages (by_actor, id)',
-    'create index if not exists board_messages_by_principal on board_messages (by_principal, id)',
-    'create index if not exists board_threads_at on board_messages (at) where re is null',
-    'create index if not exists board_threads_channel on board_messages (channel, at) where re is null',
     `create table if not exists board_versions (
-  log_index ${big} primary key,
+  board text not null default '',
+  log_index ${big} not null,
   message_id ${big} not null,
-  data text not null
+  data text not null,
+  primary key (board, log_index)
 )`,
-    'create index if not exists board_versions_message on board_versions (message_id, log_index)',
     `create table if not exists board_terms (
+  board text not null default '',
   message_id ${big} not null,
   term text not null,
   value text not null,
-  primary key (message_id, term, value)
+  primary key (board, message_id, term, value)
 )`,
-    'create index if not exists board_terms_term on board_terms (term, value, message_id)',
     // The sync state: where each thread and message lives on each platform.
-    'create table if not exists board_sync_threads (\n  thread text primary key,\n  data text not null\n)',
-    'create table if not exists board_external_threads (\n  external text primary key,\n  thread text not null\n)',
+    "create table if not exists board_sync_threads (\n  board text not null default '',\n  thread text not null,\n  data text not null,\n  primary key (board, thread)\n)",
+    "create table if not exists board_external_threads (\n  board text not null default '',\n  external text not null,\n  thread text not null,\n  primary key (board, external)\n)",
     `create table if not exists board_copies (
+  board text not null default '',
   message_id ${big} not null,
   target text not null,
   data text not null,
-  primary key (message_id, target)
+  primary key (board, message_id, target)
 )`,
     `create table if not exists board_external_messages (
-  key text primary key,
-  message_id ${big} not null
+  board text not null default '',
+  key text not null,
+  message_id ${big} not null,
+  primary key (board, key)
 )`,
+    // Tables from before a database kept several boards: their rows are the default board's, and each
+    // key takes the board in front. SQLite's get the column as their file opens (`sqliteDb`).
+    ...(dialect === 'postgres'
+      ? [
+          ...Object.keys(BOARD_KEYS).map((table) => `alter table ${table} add column if not exists board text not null default ''`),
+          `do $$ declare kept record; begin
+  for kept in select * from (values
+    ${Object.entries(BOARD_KEYS).map(([table, key]) => `('${table}', '${key}')`).join(',\n    ')}) as k(tbl, cols)
+  loop
+    if not exists (
+      select 1 from pg_index i join pg_attribute a on a.attrelid = i.indrelid and a.attnum = any(i.indkey)
+       where i.indrelid = to_regclass(kept.tbl) and i.indisprimary and a.attname = 'board'
+    ) then
+      execute format('alter table %I drop constraint %I, add primary key (board, %s)', kept.tbl, kept.tbl || '_pkey', kept.cols);
+    end if;
+  end loop;
+end $$`,
+        ]
+      : []),
+    'create unique index if not exists board_messages_board_event on board_messages (board, event_id)',
+    ...(dialect === 'postgres' ? ['alter table board_messages drop constraint if exists board_messages_event_id_key'] : []),
+    'create index if not exists board_messages_board_channel on board_messages (board, channel, id)',
+    'create index if not exists board_messages_board_re on board_messages (board, re, id)',
+    'create index if not exists board_messages_board_by_actor on board_messages (board, by_actor, id)',
+    'create index if not exists board_messages_board_by_principal on board_messages (board, by_principal, id)',
+    'create index if not exists board_threads_board_at on board_messages (board, at) where re is null',
+    'create index if not exists board_threads_board_channel on board_messages (board, channel, at) where re is null',
+    'create index if not exists board_versions_board_message on board_versions (board, message_id, log_index)',
+    'create index if not exists board_terms_board_term on board_terms (board, term, value, message_id)',
+    // The indexes those replace, which didn't start with the board.
+    ...['board_messages_channel', 'board_messages_re', 'board_messages_by_actor', 'board_messages_by_principal', 'board_threads_at', 'board_threads_channel', 'board_versions_message', 'board_terms_term'].map(
+      (index) => `drop index if exists ${index}`,
+    ),
     // A person's recent roots were for telling their own posts' echoes apart, which nothing does now.
     'drop index if exists board_messages_recent',
     // What's been done to the tables once, for all: `mention_terms`, the mentions reindexed from text.
@@ -173,13 +220,13 @@ function clauses(filter: MessageFilter, p: Params): string[] {
         return `substr(t.value, 1, length(${at})) = ${at}`
       }),
     ]
-    out.push(either.length ? `exists (select 1 from board_terms t where t.message_id = m.id and t.term = '${MENTION}' and (${either.join(' or ')}))` : '1 = 0')
+    out.push(either.length ? `exists (select 1 from board_terms t where t.board = m.board and t.message_id = m.id and t.term = '${MENTION}' and (${either.join(' or ')}))` : '1 = 0')
   }
   if (filter.from !== undefined) out.push(`coalesce(m.from_key, 'board') = ${p.add(filter.from)}`)
   if (filter.text !== undefined) out.push(`m.text_lower like ${p.add(`%${likeEscape(filter.text)}%`)} escape '\\'`)
   for (const label of filter.labels ?? []) {
     const values = label.values === null ? '' : ` and t.value in (${p.list(label.values)})`
-    out.push(`exists (select 1 from board_terms t where t.message_id in (m.id, m.re) and t.term = ${p.add(label.key)}${values})`)
+    out.push(`exists (select 1 from board_terms t where t.board = m.board and t.message_id in (m.id, m.re) and t.term = ${p.add(label.key)}${values})`)
   }
   return out
 }
@@ -187,25 +234,26 @@ function clauses(filter: MessageFilter, p: Params): string[] {
 const parse = (row: Record<string, unknown> | undefined): Message | null =>
   row === undefined || row.data === null || row.data === undefined ? null : (JSON.parse(String(row.data)) as Message)
 
-/** The tables on a SQL database. */
-export function sqlTables(db: Db): MessageTables {
+/** The tables on a SQL database: those of `board`, when the database keeps several, and the default board's otherwise. */
+export function sqlTables(db: Db, board = ''): MessageTables {
   /**
    * Tables from before mentions were text index a message's mentions as the actor IDs its write
    * resolved them to. Once per database, each message whose text has an `@` gets the terms its
    * text has instead, unless a writer changed its text in between, which reindexed it already.
-   * A read that filters on mentions waits for it.
+   * A read that filters on mentions waits for it. Those tables kept one board, the default one.
    */
   async function reindexMentions() {
+    if (board !== '') return
     if ((await db.all({ text: 'select 1 from board_meta where key = $1', values: [MENTION_TERMS] })).length > 0) return
-    const rows = await db.all({ text: "select id, data from board_messages where text_lower like '%@%'", values: [] })
+    const rows = await db.all({ text: "select id, data from board_messages where board = '' and text_lower like '%@%'", values: [] })
     const writes: Sql[] = []
     for (const row of rows) {
       const message = parse(row)!
       // The text as it was read: a writer that changed it since rewrote its terms. Compared lowercased,
       // as the table keeps it, so the check reads no JSON and runs the same on every dialect.
-      const unchanged = '(select text_lower from board_messages where id = cast($1 as bigint)) = cast($2 as text)'
+      const unchanged = "(select text_lower from board_messages where board = '' and id = cast($1 as bigint)) = cast($2 as text)"
       const read = clean(message.text.toLowerCase())
-      writes.push({ text: `delete from board_terms where message_id = cast($1 as bigint) and term = '${MENTION}' and ${unchanged}`, values: [message.id, read] })
+      writes.push({ text: `delete from board_terms where board = '' and message_id = cast($1 as bigint) and term = '${MENTION}' and ${unchanged}`, values: [message.id, read] })
       for (const term of indexedMentions(message.text))
         writes.push({
           text: `insert into board_terms (message_id, term, value) select cast($1 as bigint), '${MENTION}', cast($3 as text) where ${unchanged} on conflict do nothing`,
@@ -223,7 +271,9 @@ export function sqlTables(db: Db): MessageTables {
     return reindexed
   }
 
-  const positionSql: Sql = { text: 'select log_index from board_positions where consumer = $1', values: [TABLES_CONSUMER] }
+  /** Each board's projection has a position of its own. */
+  const consumer = board === '' ? TABLES_CONSUMER : `${TABLES_CONSUMER}:${board}`
+  const positionSql: Sql = { text: 'select log_index from board_positions where consumer = $1', values: [consumer] }
   const position = (rows: Record<string, unknown>[]) => (rows[0] ? Number(rows[0].log_index) : 0)
 
   const claim = (index: number): Sql => ({
@@ -231,17 +281,17 @@ export function sqlTables(db: Db): MessageTables {
   on conflict (consumer) do update set log_index = excluded.log_index
   where board_positions.log_index < excluded.log_index
   returning 1 as claimed`,
-    values: [TABLES_CONSUMER, index],
+    values: [consumer, index],
   })
 
   /** Only the event right after the position: never ahead of events the tables haven't applied. */
   const claimNext = (index: number): Sql => ({
     text: 'update board_positions set log_index = $2 where consumer = $1 and log_index = $3 returning 1 as claimed',
-    values: [TABLES_CONSUMER, index, index - 1],
+    values: [consumer, index, index - 1],
   })
 
   async function row(id: number) {
-    const [found] = await db.all({ text: 'select data, replies, at from board_messages where id = $1', values: [id] })
+    const [found] = await db.all({ text: 'select data, replies, at from board_messages where board = $1 and id = $2', values: [board, id] })
     return found
   }
 
@@ -254,8 +304,8 @@ export function sqlTables(db: Db): MessageTables {
     const root = rootRow ? { replies: Number(rootRow.replies), at: Number(rootRow.at) } : undefined
     if (event.type === 'message.deleted' && message && !message.deleted && root?.at === id) {
       const [newest] = await db.all({
-        text: 'select max(id) as id from board_messages where re = $1 and not deleted and id <> $2',
-        values: [rootId, id],
+        text: 'select max(id) as id from board_messages where board = $1 and re = $2 and not deleted and id <> $3',
+        values: [board, rootId, id],
       })
       return { message, root, previousLast: newest?.id === null || newest?.id === undefined ? null : Number(newest.id) }
     }
@@ -264,12 +314,12 @@ export function sqlTables(db: Db): MessageTables {
 
   async function syncBefore(event: BoardEvent) {
     const reads = syncReads(event)
-    const [thread] = reads.thread === null ? [] : await db.all({ text: 'select data from board_sync_threads where thread = $1', values: [clean(reads.thread)] })
+    const [thread] = reads.thread === null ? [] : await db.all({ text: 'select data from board_sync_threads where board = $1 and thread = $2', values: [board, clean(reads.thread)] })
     const [copy] =
       reads.copy === null
         ? []
-        : await db.all({ text: 'select data from board_copies where message_id = $1 and target = $2', values: [reads.copy[0], clean(reads.copy[1])] })
-    const [owner] = reads.external === undefined ? [] : await db.all({ text: 'select thread from board_external_threads where external = $1', values: [clean(reads.external)] })
+        : await db.all({ text: 'select data from board_copies where board = $1 and message_id = $2 and target = $3', values: [board, reads.copy[0], clean(reads.copy[1])] })
+    const [owner] = reads.external === undefined ? [] : await db.all({ text: 'select thread from board_external_threads where board = $1 and external = $2', values: [board, clean(reads.external)] })
     return {
       ...(owner ? { owner: String(owner.thread) } : {}),
       thread: thread ? (JSON.parse(String(thread.data)) as SyncedThread) : undefined,
@@ -328,47 +378,47 @@ export function sqlTables(db: Db): MessageTables {
       if (m.created)
         out.push({
           text: `insert into board_messages
-  (id, event_id, channel, re, by_actor, by_principal, by_profile, from_key, no_sync, text_lower, deleted, created_at, data)
-  values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
-          values: [m.id, m.event_id, m.channel, m.re, m.by_actor, m.by_principal, m.by_profile, m.from_key, m.no_sync, m.text_lower, m.deleted, m.created_at, m.data],
+  (board, id, event_id, channel, re, by_actor, by_principal, by_profile, from_key, no_sync, text_lower, deleted, created_at, data)
+  values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+          values: [board, m.id, m.event_id, m.channel, m.re, m.by_actor, m.by_principal, m.by_profile, m.from_key, m.no_sync, m.text_lower, m.deleted, m.created_at, m.data],
         })
       else
-        out.push({ text: 'update board_messages set text_lower = $1, deleted = $2, data = $3 where id = $4', values: [m.text_lower, m.deleted, m.data, m.id] })
-      out.push({ text: 'insert into board_versions (log_index, message_id, data) values ($1, $2, $3)', values: [index, m.id, m.data] })
+        out.push({ text: 'update board_messages set text_lower = $1, deleted = $2, data = $3 where board = $4 and id = $5', values: [m.text_lower, m.deleted, m.data, board, m.id] })
+      out.push({ text: 'insert into board_versions (board, log_index, message_id, data) values ($1, $2, $3, $4)', values: [board, index, m.id, m.data] })
       if (terms) {
-        if (!m.created) out.push({ text: 'delete from board_terms where message_id = $1', values: [m.id] })
+        if (!m.created) out.push({ text: 'delete from board_terms where board = $1 and message_id = $2', values: [board, m.id] })
         // A few hundred rows to a statement: a message's terms can outnumber SQLite's bound parameters.
         for (let first = 0; first < terms.length; first += TERMS_PER_INSERT) {
           const p = new Params()
           const tuples = terms
             .slice(first, first + TERMS_PER_INSERT)
-            .map(([term, value]) => `(${p.add(m.id)}, ${p.add(term)}, ${p.add(value)})`)
-          out.push({ text: `insert into board_terms (message_id, term, value) values ${tuples.join(', ')}`, values: p.values })
+            .map(([term, value]) => `(${p.add(board)}, ${p.add(m.id)}, ${p.add(term)}, ${p.add(value)})`)
+          out.push({ text: `insert into board_terms (board, message_id, term, value) values ${tuples.join(', ')}`, values: p.values })
         }
       }
     }
     if (summary)
-      out.push({ text: 'update board_messages set replies = $1, at = $2 where id = $3', values: [summary.replies, summary.at, summary.root] })
+      out.push({ text: 'update board_messages set replies = $1, at = $2 where board = $3 and id = $4', values: [summary.replies, summary.at, board, summary.root] })
     if (sync) {
       if (sync.thread)
         out.push({
-          text: 'insert into board_sync_threads (thread, data) values ($1, $2) on conflict (thread) do update set data = excluded.data',
-          values: [sync.thread.key, sync.thread.data],
+          text: 'insert into board_sync_threads (board, thread, data) values ($1, $2, $3) on conflict (board, thread) do update set data = excluded.data',
+          values: [board, sync.thread.key, sync.thread.data],
         })
       for (const [external, thread] of sync.external_threads)
         out.push({
-          text: 'insert into board_external_threads (external, thread) values ($1, $2) on conflict (external) do update set thread = excluded.thread',
-          values: [external, thread],
+          text: 'insert into board_external_threads (board, external, thread) values ($1, $2, $3) on conflict (board, external) do update set thread = excluded.thread',
+          values: [board, external, thread],
         })
       for (const [message, target, data] of sync.copies)
         out.push({
-          text: 'insert into board_copies (message_id, target, data) values ($1, $2, $3) on conflict (message_id, target) do update set data = excluded.data',
-          values: [message, target, data],
+          text: 'insert into board_copies (board, message_id, target, data) values ($1, $2, $3, $4) on conflict (board, message_id, target) do update set data = excluded.data',
+          values: [board, message, target, data],
         })
       for (const [key, message] of sync.external_messages)
         out.push({
-          text: 'insert into board_external_messages (key, message_id) values ($1, $2) on conflict (key) do update set message_id = excluded.message_id',
-          values: [key, message],
+          text: 'insert into board_external_messages (board, key, message_id) values ($1, $2, $3) on conflict (board, key) do update set message_id = excluded.message_id',
+          values: [board, key, message],
         })
     }
     return out
@@ -390,14 +440,14 @@ export function sqlTables(db: Db): MessageTables {
 
   function threadsQuery(filter: MessageFilter, page: ThreadsPage): Sql {
     const p = new Params()
-    const where = ['r.re is null']
+    const where = [`r.board = ${p.add(board)}`, 'r.re is null']
     // A thread's messages are all in its root's channel: that filter goes on the root, where an index has it.
     const { channel, channels, ...rest } = filter
     if (channel) where.push(channelClause('r', channel, p))
     if (channels) where.push(channels.length ? `r.channel in (${p.list(channels)})` : '1 = 0')
     const matching = clauses(rest, p)
     if (matching.length > 0)
-      where.push(`r.id in (select coalesce(m.re, m.id) from board_messages m where ${matching.join(' and ')})`)
+      where.push(`r.id in (select coalesce(m.re, m.id) from board_messages m where m.board = r.board and ${matching.join(' and ')})`)
     if (page.after !== undefined) where.push(`r.at > ${p.add(page.after)}`)
     if (page.before !== undefined) where.push(`(r.at < ${p.add(page.before.at)} or (r.at = ${p.add(page.before.at)} and r.id < ${p.add(page.before.id)}))`)
     const order = page.after !== undefined ? 'asc' : 'desc'
@@ -405,7 +455,7 @@ export function sqlTables(db: Db): MessageTables {
     const limit = page.after !== undefined ? page.limit : page.limit + 1
     return {
       text: `select r.data as data, r.replies as replies, r.at as at, l.data as last
-from board_messages r left join board_messages l on l.id = r.at and r.at <> r.id
+from board_messages r left join board_messages l on l.board = r.board and l.id = r.at and r.at <> r.id
 where ${where.join(' and ')}
 order by r.at ${order}, r.id ${order} limit ${p.add(limit)}`,
       values: p.values,
@@ -415,13 +465,13 @@ order by r.at ${order}, r.id ${order} limit ${p.add(limit)}`,
   /** Roots that match, each with its summary, by ID: a root's own row holds its reply count and its latest reply. */
   function rootsQuery(filter: MessageFilter, page: Page): Sql {
     const p = new Params()
-    const where = ['m.re is null', ...clauses(filter, p)]
+    const where = [`m.board = ${p.add(board)}`, 'm.re is null', ...clauses(filter, p)]
     if (page.before !== undefined) where.push(`m.id < ${p.add(page.before)}`)
     if (page.after !== undefined) where.push(`m.id > ${p.add(page.after)}`)
     const order = page.after !== undefined ? 'asc' : 'desc'
     return {
       text: `select m.data as data, m.replies as replies, l.data as last
-from board_messages m left join board_messages l on l.id = m.at and m.at <> m.id
+from board_messages m left join board_messages l on l.board = m.board and l.id = m.at and m.at <> m.id
 where ${where.join(' and ')}
 order by m.id ${order} limit ${p.add(page.limit)}`,
       values: p.values,
@@ -453,7 +503,7 @@ order by m.id ${order} limit ${p.add(page.limit)}`,
     },
 
     async byEventId(eventId) {
-      const [found] = await db.all({ text: 'select data from board_messages where event_id = $1', values: [clean(eventId)] })
+      const [found] = await db.all({ text: 'select data from board_messages where board = $1 and event_id = $2', values: [board, clean(eventId)] })
       return parse(found)
     },
 
@@ -463,8 +513,8 @@ order by m.id ${order} limit ${p.add(page.limit)}`,
       const p = new Params()
       const rows = await db.all({
         text: `select v.message_id as id, v.data as data from board_versions v
-where v.message_id in (${p.list([...new Set(ids)])})
-  and v.log_index = (select max(w.log_index) from board_versions w where w.message_id = v.message_id and w.log_index <= ${p.add(index)})`,
+where v.board = ${p.add(board)} and v.message_id in (${p.list([...new Set(ids)])})
+  and v.log_index = (select max(w.log_index) from board_versions w where w.board = v.board and w.message_id = v.message_id and w.log_index <= ${p.add(index)})`,
         values: p.values,
       })
       for (const found of rows) out.set(Number(found.id), parse(found)!)
@@ -472,19 +522,19 @@ where v.message_id in (${p.list([...new Set(ids)])})
     },
 
     async thread(root) {
-      const rows = await db.all({ text: 'select data from board_messages where id = $1 or re = $1 order by id', values: [root] })
+      const rows = await db.all({ text: 'select data from board_messages where board = $1 and (id = $2 or re = $2) order by id', values: [board, root] })
       return rows.map((found) => parse(found)!)
     },
 
     async messages(filter, page) {
       if (filter.mentions) await mentionsReady()
       const p = new Params()
-      const where = clauses(filter, p)
+      const where = [`m.board = ${p.add(board)}`, ...clauses(filter, p)]
       if (page.before !== undefined) where.push(`m.id < ${p.add(page.before)}`)
       if (page.after !== undefined) where.push(`m.id > ${p.add(page.after)}`)
       const order = page.after !== undefined ? 'asc' : 'desc'
       const query: Sql = {
-        text: `select m.data as data from board_messages m${where.length ? ` where ${where.join(' and ')}` : ''} order by m.id ${order} limit ${p.add(page.limit)}`,
+        text: `select m.data as data from board_messages m where ${where.join(' and ')} order by m.id ${order} limit ${p.add(page.limit)}`,
         values: p.values,
       }
       const [positions, rows] = await db.read([positionSql, query])
@@ -510,12 +560,12 @@ where v.message_id in (${p.list([...new Set(ids)])})
     },
 
     async syncOf(thread) {
-      const [found] = await db.all({ text: 'select data from board_sync_threads where thread = $1', values: [clean(thread)] })
+      const [found] = await db.all({ text: 'select data from board_sync_threads where board = $1 and thread = $2', values: [board, clean(thread)] })
       return found ? (JSON.parse(String(found.data)) as SyncedThread) : null
     },
 
     async threadOf(external) {
-      const [found] = await db.all({ text: 'select thread from board_external_threads where external = $1', values: [clean(external)] })
+      const [found] = await db.all({ text: 'select thread from board_external_threads where board = $1 and external = $2', values: [board, clean(external)] })
       return found ? String(found.thread) : null
     },
 
@@ -524,7 +574,7 @@ where v.message_id in (${p.list([...new Set(ids)])})
       if (ids.length === 0) return out
       const p = new Params()
       const rows = await db.all({
-        text: `select message_id, target, data from board_copies where message_id in (${p.list([...new Set(ids)])})`,
+        text: `select message_id, target, data from board_copies where board = ${p.add(board)} and message_id in (${p.list([...new Set(ids)])})`,
         values: p.values,
       })
       for (const found of rows) {
@@ -537,22 +587,22 @@ where v.message_id in (${p.list([...new Set(ids)])})
 
     async messageOf(externalThread, platformMessage) {
       const [found] = await db.all({
-        text: 'select message_id from board_external_messages where key = $1',
-        values: [clean(externalMessageKey(externalThread, platformMessage))],
+        text: 'select message_id from board_external_messages where board = $1 and key = $2',
+        values: [board, clean(externalMessageKey(externalThread, platformMessage))],
       })
       return found ? Number(found.message_id) : null
     },
 
     async externalThreads() {
-      return (await db.all({ text: 'select external from board_external_threads', values: [] })).map((found) => String(found.external))
+      return (await db.all({ text: 'select external from board_external_threads where board = $1', values: [board] })).map((found) => String(found.external))
     },
 
     async withAttachment(attachment) {
       const rows = await db.all({
         text: `select m.data as data from board_messages m
-where exists (select 1 from board_terms t where t.message_id = m.id and t.term = '${ATTACHMENT}' and t.value = $1)
+where m.board = $1 and exists (select 1 from board_terms t where t.board = m.board and t.message_id = m.id and t.term = '${ATTACHMENT}' and t.value = $2)
 order by m.id`,
-        values: [clean(attachment)],
+        values: [board, clean(attachment)],
       })
       return rows.map((found) => parse(found)!)
     },
