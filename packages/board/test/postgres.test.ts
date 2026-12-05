@@ -502,6 +502,7 @@ describe(`postgres() with several boards in one database, on ${POSTGRES}`, () =>
       expect(texts(await a.channel('general').messages())).toEqual(['hello from a @sam', 'a reply on a'])
       expect(texts(await b.channel('general').messages())).toEqual(['hello from b @sam', 'a person on b'])
       expect(texts(await unnamed.channel('general').messages())).toEqual(['hello from - @sam'])
+      expect((await unnamed.threads()).threads.map((t) => [t.replies, t.last])).toEqual([[0, null]])
       expect((await a.posted('first')).text).toBe('hello from a @sam')
       expect((await b.posted('first')).text).toBe('hello from b @sam')
       const thread = await b.thread(inA!.id)
