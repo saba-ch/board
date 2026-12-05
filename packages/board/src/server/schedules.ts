@@ -213,7 +213,7 @@ const refused = (error: unknown): null => {
  * Scheduled messages: `schedule.created` arms the first send as an A2 timer, and
  * each `schedule.due` posts as the schedule's creator, then arms the next.
  */
-export function createSchedules(options: { store?: A2Store | undefined; scheduler?: A2Scheduler | undefined; scope?: string }) {
+export function createSchedules(options: { store?: A2Store | undefined; scheduler?: A2Scheduler | undefined; scope: string }) {
   let writes: WriteContext | null = null
   let accessNow: AccessNow | null = null
   /** Posts as `identity`, through what every post does: the middleware too. */
@@ -226,8 +226,7 @@ export function createSchedules(options: { store?: A2Store | undefined; schedule
    * at a time, and Vercel Queues drains it on the deployment that appended to it, so an earlier
    * deployment never drains the one that sends' timers, and can't drop them there.
    */
-  const scope = options.scope ?? ''
-  const sends = scope + (deployment === null ? SCHEDULES_SESSION : `${SCHEDULES_SESSION}:${deployment}`)
+  const sends = options.scope + (deployment === null ? SCHEDULES_SESSION : `${SCHEDULES_SESSION}:${deployment}`)
 
   /**
    * Arms send `n`, due at `at`: the whole way, or one hop toward it. A timer's name is its identity
@@ -336,7 +335,7 @@ export function createSchedules(options: { store?: A2Store | undefined; schedule
     ...(options.scheduler ? { scheduler: options.scheduler } : {}),
     consumers: [arming, sending],
   })
-  const session = Object.assign(server.session(scope + SCHEDULES_SESSION), { forSends: server.session(sends) })
+  const session = Object.assign(server.session(options.scope + SCHEDULES_SESSION), { forSends: server.session(sends) })
   const scheduled = options.scheduler !== undefined
 
   /**
