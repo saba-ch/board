@@ -1,8 +1,8 @@
 -- The tables of a board on Postgres (@vercel/board/backend-postgres): those that keep
 -- its log, then those it reads from. Its files live in the blob store you pass it. Apply this file before the first
 -- deploy, and again when a board release says the tables changed, or pass
--- postgres({ autoMigrate: true }) to have the board apply it. Every statement creates
--- only what is missing and leaves existing data alone, so it's safe to re-run.
+-- postgres({ autoMigrate: true }) to have the board apply it. Every statement changes
+-- only what isn't in place yet and leaves existing data alone, so it's safe to re-run.
 -- The breakpoint after each statement splits it for migration tools that send one
 -- statement per query; to every other tool it's only a comment.
 
