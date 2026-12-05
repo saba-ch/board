@@ -349,6 +349,7 @@ async function updated(identity: Identity, state: AccessState, { id, add, remove
  */
 export function createTrust(options: {
   store: Parameters<typeof createServer>[0]['store']
+  scope?: string
   /** What a principal may do now, or under `grants`, the snapshot a grant write appends to. */
   accessNow: (principal: Known, grants?: readonly StoredGrant[]) => Promise<Access | null>
   /** What decides a channel for a principal, under board()'s grants. */
@@ -360,7 +361,7 @@ export function createTrust(options: {
 }) {
   const logins = () => options.logins?.() ?? false
   const accessIn: AccessIn = (principal, grants) => options.accessNow(principal, grants)
-  const session = createServer({ contract: accessContract, store: options.store }).session(ACCESS_SESSION)
+  const session = createServer({ contract: accessContract, store: options.store }).session((options.scope ?? '') + ACCESS_SESSION)
   const read = async () => (await session.state(accessReducer)).state
   /** The grants as they are now, and the index a conditional write holds them at. */
   const latest = () => session.state(accessReducer, { through: 'latest' })

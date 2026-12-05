@@ -122,7 +122,7 @@ function ownActor(owner: string, actor: string | null | undefined): string | nul
  * read is still the log's last word, so of writes that race, one lands and the rest look again.
  * A claim's lease is timed outside the board log, which holds only what came of it.
  */
-export function createTasks(options: { store?: A2Store | undefined; scheduler?: A2Scheduler | undefined }) {
+export function createTasks(options: { store?: A2Store | undefined; scheduler?: A2Scheduler | undefined; scope?: string }) {
   let bound: WriteContext | null = null
   const writes = (): WriteContext => {
     if (!bound) throw new Error('tasks used before the board bound them')
@@ -170,7 +170,7 @@ export function createTasks(options: { store?: A2Store | undefined; scheduler?: 
     ...(options.scheduler ? { scheduler: options.scheduler } : {}),
     consumers: [expiring],
   })
-  const leases = server.session(LEASES_SESSION)
+  const leases = server.session((options.scope ?? '') + LEASES_SESSION)
 
   /**
    * Arms the timer for a claim's lease. Without a scheduler there's none: a claim still checks the

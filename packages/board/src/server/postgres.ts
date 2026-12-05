@@ -1,10 +1,11 @@
 // A board on Postgres, which `@vercel/board/backend-postgres` exports: on the board's log and its
-// engine, as `local()` is, with its log, tables, and files in one database.
+// engine, as `local()` is, with its log and tables in one database, which keeps a board per name.
 import pg from 'pg'
 import { a2 } from './a2.ts'
 import type { Backend, BoardBinding, Caller, ProtocolMethods, Trust } from './backend.ts'
 import type { BlobStore } from './blob.ts'
 import { HttpError } from './errors.ts'
+import { localFile } from './local.ts'
 import { METHODS } from './routing.ts'
 import { localScheduler } from '../scheduler/local.ts'
 import { attachScheduler, engineScheduler, type Scheduler } from '../scheduler/vercel.ts'
@@ -83,10 +84,20 @@ function inBoardsWords(error: unknown): unknown {
 /** Why the database couldn't be reached or used, in a few words. */
 const unreachable = (error: unknown) => String((error as { message?: unknown }).message ?? error).split('\n')[0]!
 
+/** `blob`, with every key under `folder`. */
+const blobUnder = (blob: BlobStore, folder: string): BlobStore => ({
+  put: (key, data, contentType) => blob.put(`${folder}/${key}`, data, contentType),
+  get: (key) => blob.get(`${folder}/${key}`),
+  ...(blob.uploadUrl ? { uploadUrl: (key, options) => blob.uploadUrl!(`${folder}/${key}`, options) } : {}),
+  ...(blob.head ? { head: (key) => blob.head!(`${folder}/${key}`) } : {}),
+})
+
 /**
  * A board on Postgres (`npm i pg`): its log and its tables in one database, which any number of
- * instances share, and its files in `blob`. Apply `sql/postgres/schema.sql` from the package first. It keeps one
- * board, whatever `board({ name })` says.
+ * instances share, and its files in `blob`. Apply `sql/postgres/schema.sql` from the package first.
+ * One database keeps a board per `board({ name })`, whatever its case and whatever `board({ team })`
+ * says, each `postgres()` on the same `pool` and `blob`: a named board's files are under a folder of
+ * its own there.
  */
 export function postgres(options: PostgresOptions): PostgresBackend {
   let binding: BoardBinding | null = null
@@ -118,11 +129,13 @@ export function postgres(options: PostgresOptions): PostgresBackend {
       } catch (error) {
         throw new HttpError(500, 'no_store', `postgres: ${unreachable(error)}`)
       }
-      const store = postgresStore(pool)
+      // Names match as `local()`'s do, whatever their case; the default board is `''`.
+      const name = bound.name === null ? '' : bound.name.trim().normalize('NFC').toLowerCase()
+      const store = postgresStore(pool, name)
       // Timers in this process, unless it's given a scheduler: what came due while no instance ran, the
       // next one on Vercel catches up on.
       const own = options.scheduler ? null : localScheduler()
-      const backend = a2({ store, scheduler: own ?? engineScheduler(options.scheduler!), blob: options.blob })
+      const backend = a2({ store, scheduler: own ?? engineScheduler(options.scheduler!), blob: name === '' ? options.blob : blobUnder(options.blob, localFile(name)), board: name })
       backend.bind(bound)
       return {
         backend,

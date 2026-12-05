@@ -10,10 +10,10 @@ import { linkedIds, type Reader } from './feed.ts'
 import { waitUntil } from './wait-until.ts'
 
 /** Keeps the tables from the board's log, one event at a time, from the first. */
-export function tablesConsumer(tables: MessageTables) {
+export function tablesConsumer(tables: MessageTables, session: string = BOARD_SESSION) {
   return consumer({ contract: boardContract, name: TABLES_CONSUMER, lane: 'tables', backfill: true }).run(async (ctx) => {
     // The tables keep one position, the board session's: another session's indexes would move it.
-    if (ctx.session.id !== BOARD_SESSION) return
+    if (ctx.session.id !== session) return
     await tables.apply(ctx.event as BoardEvent)
   })
 }

@@ -56,13 +56,13 @@ export const registryReducer = reducer({
 }).fold(foldRegistry)
 
 /** Watchers registered with this board by boards on `http()`. */
-export function createRegistry(options: { store?: A2Store | undefined; scheduler?: A2Scheduler | undefined }) {
+export function createRegistry(options: { store?: A2Store | undefined; scheduler?: A2Scheduler | undefined; scope?: string }) {
   const server = createServer({
     contract: registryContract,
     ...(options.store ? { store: options.store } : {}),
     ...(options.scheduler ? { scheduler: options.scheduler } : {}),
   })
-  const session = server.session(REGISTRY_SESSION)
+  const session = server.session((options.scope ?? '') + REGISTRY_SESSION)
   const state = async () => (await session.state(registryReducer)).state
 
   return {

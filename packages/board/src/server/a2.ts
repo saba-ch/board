@@ -59,6 +59,8 @@ export type A2Options = {
    * platform's files where they are. `local()` always passes one.
    */
   blob?: BlobStore
+  /** Which of the store's boards this is, when it keeps several: its sessions are `@<board>/…`. */
+  board?: string
 }
 
 const boardServer = (options: A2Options) =>
@@ -238,7 +240,9 @@ function build(options: A2Options, binding: BoardBinding) {
   const { store } = options
   // The same A2 store object for every server: A2 recognizes its own stores by identity.
   const log = store.log
-  const registry = createRegistry({ store: log, scheduler: options.scheduler })
+  // A store that keeps several boards keeps each one's sessions apart: a name has no `/`, and no session starts with `@`.
+  const scope = options.board ? `@${options.board}/` : ''
+  const registry = createRegistry({ store: log, scheduler: options.scheduler, scope })
 
   /**
    * Who a caller is, and what it may do now: one board() verified, as it said, its access
@@ -256,11 +260,12 @@ function build(options: A2Options, binding: BoardBinding) {
     run: (id, event, trigger, attempt) => binding.run(id, event, { trigger, attempt }),
     store: log,
     scheduler: options.scheduler,
+    scope,
     registered: { state: registry.state, accessNow: (principal) => binding.accessNow(principal) },
   })
-  const schedules = createSchedules({ store: log, scheduler: options.scheduler })
-  const tasks = createTasks({ store: log, scheduler: options.scheduler })
-  const projection = tablesConsumer(store.tables)
+  const schedules = createSchedules({ store: log, scheduler: options.scheduler, scope })
+  const tasks = createTasks({ store: log, scheduler: options.scheduler, scope })
+  const projection = tablesConsumer(store.tables, scope + BOARD_SESSION)
 
   /** Sync's delivery in progress here: its receipts are its consumer's appends, fenced by its attempt. */
   const delivering = new AsyncLocalStorage<ConsumerContext<BoardEvents>>()
@@ -298,7 +303,7 @@ function build(options: A2Options, binding: BoardBinding) {
     ...(options.scheduler ? { scheduler: options.scheduler } : {}),
     consumers,
   })
-  const session = server.session(BOARD_SESSION)
+  const session = server.session(scope + BOARD_SESSION)
   const reads = createReads(store.tables, session, projection)
   const writes: WriteContext = { session, reads }
 
@@ -321,14 +326,15 @@ function build(options: A2Options, binding: BoardBinding) {
   // Who the board trusts beside its defaults: its grants.
   const access = createTrust({
     store: log,
+    scope,
     accessNow: (principal, grants) => binding.accessNow(principal, grants),
     explain: (principal, channel) => binding.explain(principal, channel),
     team: async () => (await binding.project()).teamId,
     logins: () => binding.logins,
   })
   // The schema registry, in a session of its own beside the board's.
-  const schemaRegistry = createSchemas({ store: log })
-  const inboxes = inboxServer.session(INBOXES_SESSION)
+  const schemaRegistry = createSchemas({ store: log, scope })
+  const inboxes = inboxServer.session(scope + INBOXES_SESSION)
   /** The inboxes this instance knows have an `inbox.opened`, so most pushes write nothing more. */
   const opened = new Set<string>()
 
@@ -400,7 +406,7 @@ function build(options: A2Options, binding: BoardBinding) {
   }
 
   /** A registrant's queue, in the watch contract: its watchers' and sync's matches, and its inbox. */
-  const queueOf = (owner: string) => watchers.server.session(registrantSession(owner))
+  const queueOf = (owner: string) => watchers.server.session(scope + registrantSession(owner))
 
   /**
    * A schedule's send, as its creator, through board(): its middleware sees it as any post. One the
@@ -1112,7 +1118,7 @@ function build(options: A2Options, binding: BoardBinding) {
         // This board's own sync: each platform channel's inbox, delivered here on its threads' lanes.
         for (const { id, event, raw } of events) {
           await openInbox(event.channel)
-          await inboxServer.session(inboxSession(event.channel)).append({
+          await inboxServer.session(scope + inboxSession(event.channel)).append({
             type: 'external.received',
             id: await idempotentId('board-inbox', key, id),
             payload: { sync: key, event, ...keepRaw(raw) },
@@ -1167,7 +1173,7 @@ function build(options: A2Options, binding: BoardBinding) {
       if (everywhere) {
         const channels = channel !== undefined ? [channel] : Object.keys((await inboxes.state(inboxesReducer)).state).filter((found) => found.startsWith(`${key}:`))
         for (const found of channels)
-          for (const event of await inboxServer.session(inboxSession(found)).history())
+          for (const event of await inboxServer.session(scope + inboxSession(found)).history())
             if (event.type === 'external.received' && event.payload.sync === key)
               entries.push({ id: event.id, channel: found, createdAt: new Date(event.createdAt).toISOString(), sync: key, event: event.payload.event, raw: rawOf(event.payload) } as InboxEntry)
       }
