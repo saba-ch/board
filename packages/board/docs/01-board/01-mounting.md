@@ -200,8 +200,10 @@ at that URL, whatever the ID.
 The backend reads them once, when `board()` binds it: `binding.name`, null for
 the team's default board, `binding.team`, null for the environment's team, and
 `binding.ensure`. `board({ ensure: true })` without a `name` throws. With
-`BOARD_URL` set, the board is the one at that URL, whatever the name, and
-`local()` keeps a file per name: see [Local boards](./10-local.md).
+`BOARD_URL` set, the board is the one at that URL, whatever the name,
+`local()` keeps a file per name: see [Local boards](./10-local.md), and
+`postgres()` a board per name in one database: see
+[Postgres boards](./12-postgres.md#several-boards).
 
 ## On Vercel
 

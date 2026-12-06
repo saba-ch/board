@@ -83,6 +83,8 @@ export function createWatchers(options: {
   run: (id: string, event: BoardEventView, trigger: string, attempt: number) => Promise<void>
   store?: A2Store | undefined
   scheduler?: A2Scheduler | undefined
+  /** What its sessions' IDs start with, in a store that keeps several boards. */
+  scope: string
   /** Watchers registered here, whose matches queue for their registrant to pull. */
   registered?: {
     state: () => Promise<RegistryState>
@@ -107,7 +109,7 @@ export function createWatchers(options: {
   }).run(async (ctx) => {
     // A registered watcher's matches are its registrant's to pull; a config watcher removed
     // since it matched has nothing left to run.
-    const watcher = byId.get(ctx.session.id.slice('watch:'.length))
+    const watcher = byId.get(ctx.session.id.slice(options.scope.length + 'watch:'.length))
     if (!watcher) return
     await runMatch({
       watcher: { id: watcher.id, run: (event) => options.run(watcher.id, event, ctx.event.id, ctx.attempt) },
@@ -195,7 +197,7 @@ export function createWatchers(options: {
       const shown = registration
         ? eventView(event, after, actors, await reads!.reader(access, after ? [after] : []))
         : (view ??= eventView(event, after, actors, OWN_CODE))
-      const session = registration ? registrantSession(registration.owner) : watchSession(watcher.id)
+      const session = options.scope + (registration ? registrantSession(registration.owner) : watchSession(watcher.id))
       add(session, {
         type: 'watch.matched',
         id: await idempotentId('board-watch', key, event.id),
@@ -212,7 +214,7 @@ export function createWatchers(options: {
         const reader = await reads!.reader(now, [about, ...(before ? [before] : [])])
         // A label change re-renders a copy only when the labels change what it shows: sync compares them.
         const shown = { ...eventView(event, about, actors, reader), ...(event.type === 'labels.changed' && before ? { before: messageView(before, actors, reader) } : {}) }
-        add(registrantSession(registration.owner), {
+        add(options.scope + registrantSession(registration.owner), {
           type: 'watch.matched',
           id: await idempotentId('board-watch', `@${registration.owner}/@sync`, event.id),
           payload: { thread, event: shown, sync: true },

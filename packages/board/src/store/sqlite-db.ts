@@ -1,7 +1,7 @@
 import { mkdirSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import type { DatabaseSync, StatementSync } from 'node:sqlite'
-import { ddl, type Db, type Sql } from './sql.ts'
+import { BOARD_KEYS, ddl, type Db, type Sql } from './sql.ts'
 
 /**
  * `$1` → `?`, with the value each `?` takes in `order`. Plain `?`s, not SQLite's `?1`: before
@@ -28,6 +28,14 @@ export function sqliteDb(path: string): Db {
   if (path !== ':memory:') mkdirSync(dirname(resolve(/* turbopackIgnore: true */ path)), { recursive: true })
   const db: DatabaseSync = new Database(path)
   db.exec('pragma busy_timeout = 5000')
+  // A file from before the tables named a board: its rows are the default board's, and the unique
+  // index is the key the writes name, beside the one each table was made with.
+  for (const [table, key] of Object.entries(BOARD_KEYS)) {
+    const columns = db.prepare('select name from pragma_table_info(?)').all(table)
+    if (columns.length === 0 || columns.some((column) => column.name === 'board')) continue
+    db.exec(`alter table ${table} add column board text not null default ''`)
+    db.exec(`create unique index ${table}_board on ${table} (board, ${key})`)
+  }
   for (const statement of ddl('sqlite')) db.exec(statement)
 
   const statements = new Map<string, { statement: StatementSync; order: number[] }>()

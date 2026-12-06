@@ -17,6 +17,9 @@ import { bearer, board, BOARD_URL, personToken } from './harness.ts'
 import { caller, deploymentToken, testAuth, testLocal } from './tokens.ts'
 import { freshPool, freshPoolWithTables, POSTGRES, SCHEMA, TEST_DATABASE_URL } from './postgres-harness.ts'
 import type { PgPool } from '../src/store/postgres-db.ts'
+import type { BoardOptions } from '../src/server/board.ts'
+import type { BoardEventView } from '../src/api/routes.ts'
+import pg from 'pg'
 
 const closers: (() => Promise<void>)[] = []
 afterAll(async () => {
@@ -24,7 +27,8 @@ afterAll(async () => {
 })
 
 /** A board on `backend`, whose tokens come from the local test issuer, as `localBoard()`'s do. */
-const on = (backend: ReturnType<typeof postgres>) => board({ backend, authenticate: oidcTokens({ ...testAuth, local: testLocal }), url: BOARD_URL })
+const on = (backend: ReturnType<typeof postgres>, options: Pick<BoardOptions, 'name' | 'watch'> = {}) =>
+  board({ ...options, backend, authenticate: oidcTokens({ ...testAuth, local: testLocal }), url: BOARD_URL })
 
 /** A handle on the board behind `fetch`, as `vb conformance` checks it, with `token`'s credentials. */
 const over = (fetch: (request: Request) => Promise<Response>, token: () => Promise<string>) =>
@@ -62,21 +66,34 @@ describe("postgres()'s schema.sql over releases", () => {
     expect(current.version).toBe(current.body === released.body ? released.version : released.version + 1)
   })
 
-  it("keeps a board's threads when autoMigrate applies it over the last release's", async () => {
+  it("keeps a board's threads when autoMigrate applies it over the last release's, as the default board's", async () => {
     const pool = await freshPool()
     await pool.query(RELEASED)
-    const before = postgres({ blob: memoryBlob(), pool })
-    const root = await on(before).post('dev', 'before the upgrade')
-    await before.close()
+    await pool.query(readFileSync(join(import.meta.dirname, 'postgres-board-released.sql'), 'utf8'))
+    const root = '2'
 
     const after = postgres({ blob: memoryBlob(), pool, autoMigrate: true })
     const team = on(after)
+    // A board with a name, on the tables the upgrade changed: none of the default board's rows are its own.
+    const named = postgres({ blob: memoryBlob(), pool })
+    const security = on(named, { name: 'security' })
     try {
-      await team.reply(root.id, 'after the upgrade')
-      expect((await team.thread(root.id)).replies.map((m) => m.text)).toEqual(['after the upgrade'])
+      const before = await team.thread(root)
+      expect([before.message.text, ...before.replies.map((m) => m.text)]).toEqual(['before the upgrade', 'a reply before it'])
+      expect((await team.threads({ label: { kind: 'bug' } })).threads.map((t) => t.message.id)).toEqual([root])
+      await team.reply(root, 'after the upgrade')
       expect((await pool.query('select value from board_meta where key = $1', [SCHEMA_VERSION_KEY])).rows).toEqual([{ value: String(POSTGRES_SCHEMA.version) }])
+      expect((await security.threads()).threads).toEqual([])
+      // Under a post ID the default board has too, which the last release's tables kept to one message.
+      await team.post('ops', { text: 'on the default board', id: 'landed' })
+      expect((await security.post('dev', { text: "security's own", id: 'landed' })).id).toBe(root)
+      expect((await security.posted('landed')).text).toBe("security's own")
+      // Applied again, by hand or by a deploy's migration step, it changes nothing.
+      await pool.query(SCHEMA)
+      expect((await team.channel('dev').messages()).messages.map((m) => m.text)).toEqual(['before the upgrade', 'a reply before it', 'after the upgrade'])
+      expect((await security.channel('dev').messages()).messages.map((m) => m.text)).toEqual(["security's own"])
     } finally {
-      await after.close()
+      await Promise.all([after.close(), named.close()])
     }
   }, 20_000)
 })
@@ -458,4 +475,181 @@ describe(`postgres(), on ${POSTGRES}`, () => {
     await expect(on(backend).post('dev', 'hello')).rejects.toThrow(/no database: pass connectionString, or set DATABASE_URL/)
     await backend.close()
   })
+})
+
+describe(`postgres() with several boards in one database, on ${POSTGRES}`, () => {
+  /** Boards on one pool and one blob store, one `postgres()` each: `null` is the default board. */
+  async function boards<const Names extends readonly (string | null)[]>(names: Names, watch: (name: string | null) => BoardOptions['watch'] = () => undefined) {
+    const pool = await freshPoolWithTables()
+    const blob = memoryBlob()
+    const backends = names.map(() => postgres({ blob, pool }))
+    const teams = names.map((name, i) => on(backends[i]!, { ...(name === null ? {} : { name }), watch: watch(name) }))
+    return { teams: teams as { [K in keyof Names]: ReturnType<typeof on> }, backends, close: () => Promise.all(backends.map((backend) => backend.close())) }
+  }
+  const texts = (page: { messages: { text: string }[] }) => page.messages.map((m) => m.text)
+
+  it('keeps a board per name: each reads its own messages, threads, labels, channels, and people, under the same channel names and message IDs', async () => {
+    const { teams: [a, b, unnamed], close } = await boards(['a', 'b', null])
+    try {
+      // The same channel, the same post ID, and so the same message ID, on each.
+      const [inA, inB, inUnnamed] = await Promise.all([a, b, unnamed].map((team, i) => team.post('general', { text: `hello from ${'ab-'[i]} @sam`, id: 'first' })))
+      expect([inB!.id, inUnnamed!.id]).toEqual([inA!.id, inA!.id])
+      await a.reply(inA!.id, 'a reply on a')
+      await a.label(inA!.id, { set: { kind: 'bug' } })
+      await a.post('only-a', 'elsewhere')
+      await over(b.fetch, () => personToken()).post('general', 'a person on b')
+
+      expect(texts(await a.channel('general').messages())).toEqual(['hello from a @sam', 'a reply on a'])
+      expect(texts(await b.channel('general').messages())).toEqual(['hello from b @sam', 'a person on b'])
+      expect(texts(await unnamed.channel('general').messages())).toEqual(['hello from - @sam'])
+      expect((await unnamed.threads()).threads.map((t) => [t.replies, t.last])).toEqual([[0, null]])
+      expect((await a.posted('first')).text).toBe('hello from a @sam')
+      expect((await b.posted('first')).text).toBe('hello from b @sam')
+      const thread = await b.thread(inA!.id)
+      expect([thread.message.text, thread.replies]).toEqual(['hello from b @sam', []])
+      for (const [team, found] of [[a, ['hello from a @sam']], [b, []], [unnamed, []]] as const) {
+        expect((await team.threads({ label: { kind: 'bug' } })).threads.map((t) => t.message.text)).toEqual(found)
+        expect((await team.threads({ text: 'reply on a' })).threads.map((t) => t.message.text)).toEqual(found)
+      }
+      expect((await b.threads({ mentions: 'sam' })).threads.map((t) => t.message.text)).toEqual(['hello from b @sam'])
+      expect((await a.channels()).channels.map((channel) => channel.path).sort()).toEqual(['general', 'only-a'])
+      expect((await b.channels()).channels.map((channel) => channel.path)).toEqual(['general'])
+      const people = async (team: typeof a) => (await team.actors()).filter((actor) => actor.kind === 'person').length
+      expect([await people(a), await people(b), await people(unnamed)]).toEqual([0, 1, 0])
+    } finally {
+      await close()
+    }
+  }, 30_000)
+
+  it("keeps each board's tasks, schedules, files, grants, and schemas to itself", async () => {
+    const { teams: [a, b], close } = await boards(['a', 'b'])
+    try {
+      const { task } = await a.tasks.create('work', 'fix the build')
+      expect(await b.tasks.claim({ channel: 'work' })).toBeNull()
+      expect((await b.tasks.list()).tasks).toEqual([])
+      expect((await a.tasks.claim({ channel: 'work' }))?.task.id).toBe(task.id)
+
+      const root = await a.post('general', 'deploy')
+      const onB = await b.post('general', 'deploy')
+      await a.schedule({ re: root.id }, { text: 'did it land?', in: '1s' })
+      expect((await a.schedules()).map((schedule) => schedule.text)).toEqual(['did it land?'])
+      expect(await b.schedules()).toEqual([])
+      // Both due at once: each sends its own, on its own thread.
+      await b.schedule({ re: onB.id }, { text: 'did it land on b?', in: '1s' })
+      await vi.waitFor(async () => {
+        expect((await a.thread(root.id)).replies.map((m) => m.text)).toEqual(['did it land?'])
+        expect((await b.thread(onB.id)).replies.map((m) => m.text)).toEqual(['did it land on b?'])
+      }, { timeout: 10_000 })
+      expect(texts(await b.channel('general').messages())).toEqual(['deploy', 'did it land on b?'])
+
+      const file = await a.upload({ data: new TextEncoder().encode('pixels'), name: 'shot.txt' })
+      expect(await (await a.download(file.id)).text()).toBe('pixels')
+      await expect(b.download(file.id)).rejects.toMatchObject({ status: 404 })
+      await expect(b.post('general', { text: "a's file", attachments: [file.id] })).rejects.toThrow()
+
+      const grants = async (team: typeof a) => (await team.grants()).map((grant) => grant.id)
+      const before = await grants(b)
+      await a.createGrant({ principals: [{ kind: 'user', userId: 'u_x' }], can: { 'vault/': 'all' } })
+      expect((await grants(a)).length).toBe(before.length + 1)
+      expect(await grants(b)).toEqual(before)
+      await a.createSchema({ name: 'sandbox', version: 1, schema: { type: 'object' } })
+      expect((await a.schemas()).map((schema) => schema.id)).toContain('sandbox@1')
+      expect((await b.schemas()).map((schema) => schema.id)).not.toContain('sandbox@1')
+    } finally {
+      await close()
+    }
+  }, 30_000)
+
+  it("answers each board's events with its own, and a wait only for them", async () => {
+    const { teams: [a, b], close } = await boards(['a', 'b'])
+    try {
+      await a.post('general', 'on a')
+      const { cursor } = await b.poll({ wait: 0 })
+      expect((await b.poll({ after: '0' })).events).toEqual([])
+      // A post on another board doesn't end the wait, and one on its own does.
+      const waiting = b.wait({ after: cursor }, { timeout: '20s' })
+      await a.post('general', 'on a again')
+      await new Promise((resolve) => setTimeout(resolve, 1000))
+      await b.post('general', 'on b')
+      expect(await waiting).toMatchObject({ type: 'message.posted', message: { text: 'on b' } })
+      expect((await a.poll({ after: '0' })).events.map((event) => ('message' in event ? event.message?.text : null))).toEqual(['on a', 'on a again'])
+    } finally {
+      await close()
+    }
+  }, 30_000)
+
+  it("runs a board's watchers on that board's events only, a match another board's instance left to retry included", async () => {
+    const ran: BoardEventView[] = []
+    let failed = 0
+    // Both boards name their watcher the same: a's fails, b's records what it ran on.
+    const { teams: [a, b], backends, close } = await boards(['a', 'b'], (name) => ({
+      triage: { tail: 'general', run: ({ event }) => (name === 'a' ? Promise.reject(new Error(`failed ${++failed}`)) : void ran.push(event)) },
+    }))
+    const ranOn = () => ran.map((event) => ('message' in event ? event.message?.text : null))
+    try {
+      await b.post('general', 'on b')
+      await vi.waitFor(() => expect(ranOn()).toEqual(['on b']), { timeout: 10_000 })
+      // a's instance stops with its match still to retry, and the retry comes due.
+      await a.post('general', 'on a')
+      await vi.waitFor(() => expect(failed).toBe(1), { timeout: 10_000 })
+      await backends[0]!.close()
+      await new Promise((resolve) => setTimeout(resolve, 1500))
+      await b.post('general', 'on b again')
+      await vi.waitFor(() => expect(ranOn()).toContain('on b again'), { timeout: 10_000 })
+      await new Promise((resolve) => setTimeout(resolve, 500))
+      expect(ranOn()).toEqual(['on b', 'on b again'])
+    } finally {
+      await close()
+    }
+  }, 30_000)
+
+  it('matches a name whatever its case, as local() does', async () => {
+    const { teams: [written, read], close } = await boards(['Security', ' security'])
+    try {
+      await written.post('general', 'hello')
+      expect(texts(await read.channel('general').messages())).toEqual(['hello'])
+    } finally {
+      await close()
+    }
+  })
+
+  it('passes the whole conformance kit on a named board, beside another board with messages of its own', async () => {
+    const { teams: [other, team], close } = await boards([null, 'security'])
+    try {
+      await other.post('dev', 'on the default board')
+      const withHeaders = (headers: Record<string, string>) =>
+        over((request) => {
+          for (const [name, value] of Object.entries(headers)) request.headers.set(name, value)
+          return team.fetch(request)
+        }, () => personToken())
+      const report = await conformance(over(team.fetch, () => personToken()), { withHeaders })
+      // The same four the default board skips.
+      expect(report.checks.filter((check) => check.status !== 'passed').map((check) => check.status)).toEqual(['skipped', 'skipped', 'skipped', 'skipped'])
+      expect([...new Set(report.checks.map((check) => check.group))]).toEqual(['core', 'paging', 'search', 'schedules', 'tasks', 'grants', 'schemas', 'attachments', 'watchers', 'sync'])
+      expect(texts(await other.channel('dev').messages())).toEqual(['on the default board'])
+    } finally {
+      await close()
+    }
+  }, 120_000)
+
+  // PGlite has one connection, whoever asks: only a server can show how many a pool opens.
+  it.skipIf(!TEST_DATABASE_URL)('holds no connection per board: fifty named boards, idle, stay within one pool of five', async () => {
+    // A pool of its own on a fresh database, so every connection the database has is one of its five.
+    const pool = new pg.Pool({ ...((await freshPool()) as unknown as pg.Pool).options, max: 5 })
+    await pool.query(SCHEMA)
+    const blob = memoryBlob()
+    const backends = Array.from({ length: 50 }, () => postgres({ blob, pool: pool as unknown as PgPool }))
+    try {
+      const posted = await Promise.all(backends.map((backend, i) => on(backend, { name: `team-${i}` }).post('general', `from team ${i}`)))
+      expect(new Set(posted.map((message) => message.id)).size).toBe(1)
+      // Once what each post set off has run.
+      await new Promise((resolve) => setTimeout(resolve, 2000))
+      const { rows } = await pool.query('select count(*)::int as open from pg_stat_activity where datname = current_database()')
+      expect(rows[0]!.open).toBeGreaterThan(0)
+      expect(rows[0]!.open).toBeLessThanOrEqual(5)
+    } finally {
+      await Promise.all(backends.map((backend) => backend.close()))
+      await pool.end()
+    }
+  }, 60_000)
 })
